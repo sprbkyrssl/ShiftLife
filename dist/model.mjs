@@ -23,6 +23,7 @@ export function validate(s){
  ok(s&&s.version===1&&s.settings,'Неверная версия резервной копии.');let c=s.settings;
  ok(validDay(c.anchor)&&typeof c.confirmed==='boolean'&&Array.isArray(c.cycle)&&c.cycle.length>=1&&c.cycle.length<=31&&c.cycle.every(type),'Проверьте цикл и дату начала.');
  for(let k of ['dayStart','dayEnd','nightStart','nightEnd','bedtime'])ok(validTime(c[k]),'Некорректное время.');ok(shiftHours(c,'day')>0&&shiftHours(c,'night')>0,'Начало и конец смены должны отличаться.');
+ if(Object.hasOwn(c,'reminders')){const r=c.reminders;ok(r&&typeof r.dayEnabled==='boolean'&&typeof r.nightEnabled==='boolean'&&validTime(r.dayTime)&&validTime(r.nightTime)&&[30,90,365].includes(r.days),'Некорректные настройки напоминаний.');}
  ok(number(c.sleepGoal,1,24)&&number(c.caffeineGap,0,24),'Некорректная цель или интервал.');
  ok(s.overrides&&typeof s.overrides==='object'&&!Array.isArray(s.overrides)&&Object.keys(s.overrides).length<=5000&&Object.entries(s.overrides).every(([d,t])=>validDay(d)&&type(t)),'Некорректные изменения смен.');
  for(let list of ['sleep','caffeine','mood'])ok(Array.isArray(s[list])&&s[list].length<=20000&&s[list].every(e=>e&&typeof e.id==='string'&&e.id.length>0&&e.id.length<=100)&&new Set(s[list].map(e=>e.id)).size===s[list].length,'Некорректный журнал: '+list);
