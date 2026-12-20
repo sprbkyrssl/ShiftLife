@@ -1,3 +1,4 @@
+const ORIGIN='https://shiftlife-yers.loyalatoll17.chatgpt.site';
 const K='schedule.json', TOKEN=/^[a-f0-9]{64}$/, TYPE=new Set(['day','night','off']);
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow','Referrer-Policy':'no-referrer'};
 const json=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{...headers,'Content-Type':'application/json'}});
@@ -31,21 +32,43 @@ export function calendar(r,now=new Date()){
 }
 async function read(env){const o=await env.BUCKET.get(K);return o?{record:await o.json(),etag:o.etag}:null}
 async function body(req){const reader=req.body?.getReader();if(!reader)throw Error('body');let n=0,parts=[];for(;;){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;if(n>160000){await reader.cancel();throw Error('size')}parts.push(value)}const a=new Uint8Array(n);let p=0;for(const b of parts){a.set(b,p);p+=b.length}return JSON.parse(new TextDecoder().decode(a))}
-export default {async fetch(req,env){
+async function verifyTicket(t,key,now=Date.now()){
+ if(!t||!Number.isSafeInteger(t.issued)||t.issued>now+5000||now-t.issued>60000||!/^[a-f0-9]{32}$/.test(t.nonce??'')||!TOKEN.test(t.signature??'')||typeof t.payload!=='string'||t.payload.length>140000)return null;
+ const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(key),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+ const signature=Uint8Array.from(t.signature.match(/../g),c=>parseInt(c,16));
+ const valid=await crypto.subtle.verify('HMAC',k,signature,new TextEncoder().encode(t.issued+'\n'+t.nonce+'\n'+t.payload));
+ return valid?{body:JSON.parse(t.payload),issued:t.issued}:null;
+}
+function cors(r,req){if(req.headers.get('Origin')!==ORIGIN)return r;const h=new Headers(r.headers);h.set('Access-Control-Allow-Origin',ORIGIN);h.set('Vary','Origin');return new Response(r.body,{status:r.status,headers:h})}
+async function handle(req,env){
+
  try{
   const u=new URL(req.url),match=u.pathname.match(/^\/calendar\/([a-f0-9]{64})\.ics$/);
   if(req.method==='GET'&&u.pathname==='/health')return json({ok:true});
   if((req.method==='GET'||req.method==='HEAD')&&match){const x=await read(env);if(!x||!x.record.active||!eq(match[1],x.record.token))return new Response('Not found',{status:404,headers});return new Response(req.method==='HEAD'?null:calendar(x.record),{headers:{...headers,'Content-Type':'text/calendar; charset=utf-8'}})}
-  if(req.method!=='POST'||u.pathname!=='/manage'||!TOKEN.test(env.SYNC_KEY??'')||!eq(req.headers.get('X-ShiftLife-Sync-Key'),env.SYNC_KEY))return json({error:'not found'},404);
-  const b=await body(req),x=await read(env),old=x?.record;
+  if(req.method==='OPTIONS'&&u.pathname==='/manage'&&req.headers.get('Origin')===ORIGIN)return new Response(null,{status:204,headers:{...headers,'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Access-Control-Max-Age':'300'}});
+  if(req.method!=='POST'||u.pathname!=='/manage'||!TOKEN.test(env.SYNC_KEY??''))return json({error:'not found'},404);
+  let b,issued=0;
+  const origin=req.headers.get('Origin');
+  if(origin===ORIGIN){const t=await verifyTicket(await body(req),env.SYNC_KEY);if(!t)return json({error:'invalid ticket',code:'TICKET'},403);b=t.body;issued=t.issued}
+  else if(!origin&&eq(req.headers.get('X-ShiftLife-Sync-Key'),env.SYNC_KEY)){b=await body(req)}
+  else return json({error:'not found'},404);
+  if(!b||typeof b!=='object')return json({error:'invalid action'},400);
+  const x=await read(env),old=x?.record;
+
   if(b.action==='status')return json({active:!!old?.active,token:old?.active?old.token:null,updated:old?.updated??null});
+  if(issued&&issued<=(old?.lastGrantAt??0))return json({error:'expired or replayed request',code:'REPLAY'},409);
   if(!['enable','update','rotate','revoke'].includes(b.action))return json({error:'invalid action'},400);
   if(b.action==='enable'&&old?.active)return json({error:'already active'},409);
   if(b.action!=='enable'&&(!old?.active||!eq(b.token,old.token)))return json({error:'stale subscription'},409);
   const r=b.action==='revoke'?{active:false,token:null,schedule:null,revision:(old?.revision??0)+1,updated:new Date().toISOString()}:{active:true,token:b.action==='update'?old.token:token(),schedule:valid(b.schedule),revision:(old?.revision??0)+1,updated:new Date().toISOString()};
-  if(b.action==='update'&&JSON.stringify(old.schedule)===JSON.stringify(r.schedule))return json({active:true,token:old.token,updated:old.updated});
+  const same=b.action==='update'&&JSON.stringify(old.schedule)===JSON.stringify(r.schedule);
+  if(same&&!issued)return json({active:true,token:old.token,updated:old.updated});
+  if(same){r.revision=old.revision;r.updated=old.updated;}
+  r.lastGrantAt=Math.max(issued,old?.lastGrantAt??0);
   const put=await env.BUCKET.put(K,JSON.stringify(r),{onlyIf:x?{etagMatches:x.etag}:{etagDoesNotMatch:'*'}});
   if(!put)return json({error:'concurrent update'},409);
   return json({active:r.active,token:r.token,updated:r.updated});
  }catch{return json({error:'invalid request or unavailable'},400)}
-}};
+}
+export default {async fetch(req,env){const r=await handle(req,env);return new URL(req.url).pathname==='/manage'?cors(r,req):r}};
